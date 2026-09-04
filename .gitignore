@@ -1,0 +1,16 @@
+# Downloaded market data — regenerate with download_historical.py
+data/
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE
+.idea/
+*.iml
+
+# OS
+.DS_Store
