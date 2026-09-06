@@ -30,10 +30,11 @@ import time
 
 import fastavro
 import pandas as pd
-from confluent_kafka import Producer
+from confluent_kafka import KafkaError, KafkaException, Producer
+from confluent_kafka.admin import AdminClient, NewTopic
 import urllib.request
 
-from instruments import BY_HL_COIN, canonical_coin
+from instruments import BY_HL_COIN
 
 AVRO_SCHEMA_DICT = {
     "namespace": "com.stitch80.historicalloader.avro",
@@ -60,6 +61,17 @@ AVRO_SCHEMA_DICT = {
 
 TOPIC_PREFIX = "proxy.yahoo.klines"
 
+# Topic provisioning defaults — must match the JVM loaders' settings (see
+# `kafka.topic` in binance-historical-data-loader and
+# hyperliquid-historical-data-loader application.yml): 1 partition,
+# replication factor 1, infinite retention, delete cleanup policy.
+TOPIC_PARTITIONS = 1
+TOPIC_REPLICATION_FACTOR = 1
+TOPIC_CONFIG = {
+    "retention.ms": "-1",
+    "cleanup.policy": "delete",
+}
+
 
 def topic_name(prefix: str, coin: str, interval: str) -> str:
     """Kafka topic for a coin+interval in the Yahoo proxy namespace. Colons
@@ -67,6 +79,37 @@ def topic_name(prefix: str, coin: str, interval: str) -> str:
     "xyz_gold" — the convention is kept for consistency with the JVM
     producers (hyperliquid-kafka-producer, hyperliquid-historical-data-loader)."""
     return f"{prefix}.{coin.lower().replace(':', '_')}.{interval}"
+
+
+def ensure_topic_exists(admin_client: AdminClient, topic: str) -> None:
+    """Create `topic` if the broker doesn't already have it.
+
+    The broker runs with KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=false, so unlike
+    the two JVM loaders — which each provision their topic via a
+    KafkaTopicManager before ingesting — nothing creates these topics for us.
+    This mirrors only their creation step, not their clearing step: it never
+    touches a topic that already exists, so re-running this script simply
+    re-produces and upserts.
+    """
+    existing = admin_client.list_topics(timeout=10).topics
+    if topic in existing:
+        return
+
+    new_topic = NewTopic(
+        topic,
+        num_partitions=TOPIC_PARTITIONS,
+        replication_factor=TOPIC_REPLICATION_FACTOR,
+        config=TOPIC_CONFIG,
+    )
+    futures = admin_client.create_topics([new_topic])
+    try:
+        futures[topic].result()  # blocks until creation completes
+        print(f"  Created topic: {topic}")
+    except KafkaException as e:
+        if e.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
+            pass  # harmless race with another creator
+        else:
+            raise RuntimeError(f"Failed to create topic '{topic}': {e}") from e
 
 # Parse the Avro schema for fastavro
 PARSED_SCHEMA = fastavro.parse_schema(AVRO_SCHEMA_DICT)
@@ -212,6 +255,7 @@ def main():
         "enable.idempotence": True,
     }
     producer = Producer(producer_conf)
+    admin_client = AdminClient({"bootstrap.servers": args.bootstrap_servers})
 
     total_records = 0
     for filepath in csv_files:
@@ -220,18 +264,30 @@ def main():
         bare_coin = parts[0]
         interval = parts[1] if len(parts) > 1 else "1d"
 
-        # Resolve the canonical Hyperliquid identifier ("xyz:GOLD") so the
-        # symbol matches what the realtime producers publish. Unknown files
-        # load with their bare name — flagged, not guessed.
+        # Use the bare hl_coin name ("GOLD"), never canonical_coin()'s HIP-3
+        # form ("xyz:GOLD" -> "XYZ:GOLD" on the wire). That canonical form is
+        # byte-identical to the symbol the real Hyperliquid loader publishes
+        # for the same asset/interval, and enriched_klines_backtest keys on
+        # (symbol, interval, open_time) — colliding rows would upsert over
+        # each other and share indicator state between two different
+        # instruments (a 24/7 perp and a Yahoo daily proxy). See universe
+        # scale-up plan decision D3 / ADR 0001. Bare hl_coin names are
+        # collision-free: Binance uses XAUUSDT/NVDAUSDT and the Hyperliquid
+        # main dex has no GOLD/NVDA/SP500/EUR listing. Unknown files load
+        # with their bare name — flagged, not guessed.
         inst = BY_HL_COIN.get(bare_coin.upper())
         if inst is not None:
-            coin = canonical_coin(inst)
+            coin = inst["hl_coin"]
         else:
             coin = bare_coin
             print(f"  WARNING: {bare_coin} not in instruments.py — "
                   f"loading with bare symbol '{bare_coin.upper()}'")
 
         topic = topic_name(args.topic_prefix, coin, interval)
+
+        # The broker doesn't auto-create topics — make sure it exists before
+        # we register a schema or produce against it.
+        ensure_topic_exists(admin_client, topic)
 
         # Register schema if not cached
         if topic not in schema_cache:
