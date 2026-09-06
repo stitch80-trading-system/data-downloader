@@ -34,9 +34,16 @@ def download_instrument(ticker: str, hl_coin: str, description: str,
         if isinstance(data.columns, pd.MultiIndex):
             data.columns = data.columns.get_level_values(0)
 
-        # Standardize column names
+        # Standardize column names.
+        #
+        # open_time must be epoch MILLISECONDS. Do not reach for `.astype(int) // 10**6`:
+        # that assumes the index is nanosecond-resolution, and pandas >= 2 preserves the
+        # source resolution instead. yfinance 1.7 / pandas 3.0 hand back datetime64[s], so
+        # that expression silently yields 1420 instead of 1420156800000 — a well-formed CSV
+        # full of garbage, reported as "OK". Converting to datetime64[ms] first is correct
+        # at any index resolution.
         df = pd.DataFrame({
-            "open_time": data.index.astype(int) // 10**6,  # datetime → epoch ms
+            "open_time": data.index.astype("datetime64[ms]").astype("int64"),
             "open": data["Open"].astype(str),
             "high": data["High"].astype(str),
             "low": data["Low"].astype(str),
@@ -46,6 +53,15 @@ def download_instrument(ticker: str, hl_coin: str, description: str,
 
         # Compute close_time as open_time + 24h - 1ms (daily candle)
         df["close_time"] = df["open_time"] + 86400000 - 1
+
+        # Guard the unit. The failure above was silent, so refuse to write a CSV whose
+        # timestamps are not plausible epoch-ms (>= 2000-01-01, < 2100-01-01).
+        ot_min, ot_max = int(df["open_time"].min()), int(df["open_time"].max())
+        if not (946_684_800_000 <= ot_min <= ot_max < 4_102_444_800_000):
+            raise ValueError(
+                f"{hl_coin}: open_time is not epoch milliseconds "
+                f"(min={ot_min}, max={ot_max}) — check the pandas index resolution"
+            )
 
         # Drop rows with NaN prices
         df = df.dropna(subset=["open", "high", "low", "close"])
