@@ -2,8 +2,11 @@
 """
 Loads downloaded CSV files into Kafka topics for processing by the trading-data-processing-core.
 
-Topics follow the naming convention: hist.hyperliquid.klines.<coin>.<interval>
-Each record is serialized as Avro with Confluent Schema Registry wire format.
+Topics follow the naming convention: proxy.yahoo.klines.<coin>.<interval>
+This is the Tier B proxy namespace for Yahoo Finance daily bars — kept separate
+from real venue data (hist.<exchange>.klines.*). Each record is serialized as
+Avro with Confluent Schema Registry wire format and carries a
+dataSource="proxy" field so it can never be mistaken for venue data downstream.
 
 The first record in each topic gets the X-Warmup-Reset header to trigger state reset
 in the IndicatorProcessor. All records get the X-Warmup header.
@@ -51,15 +54,17 @@ AVRO_SCHEMA_DICT = {
         {"name": "takerBuyBaseVolume", "type": "string", "default": "0"},
         {"name": "takerBuyQuoteVolume", "type": "string", "default": "0"},
         {"name": "ingestionTime", "type": "long"},
+        {"name": "dataSource", "type": ["null", "string"], "default": None},
     ],
 }
 
-TOPIC_PREFIX = "hist.hyperliquid.klines"
+TOPIC_PREFIX = "proxy.yahoo.klines"
 
 
 def topic_name(prefix: str, coin: str, interval: str) -> str:
-    """Kafka topic for a coin+interval. Colons are illegal in topic names, so
-    HIP-3 coins like "xyz:GOLD" map to "xyz_gold" — same convention as the JVM
+    """Kafka topic for a coin+interval in the Yahoo proxy namespace. Colons
+    are illegal in topic names, so HIP-3 coins like "xyz:GOLD" map to
+    "xyz_gold" — the convention is kept for consistency with the JVM
     producers (hyperliquid-kafka-producer, hyperliquid-historical-data-loader)."""
     return f"{prefix}.{coin.lower().replace(':', '_')}.{interval}"
 
@@ -132,6 +137,7 @@ def load_csv_to_kafka(filepath: str, coin: str, interval: str,
             "takerBuyBaseVolume": "0",
             "takerBuyQuoteVolume": "0",
             "ingestionTime": int(time.time() * 1000),
+            "dataSource": "proxy",
         }
 
         value = serialize_avro(record, schema_id)

@@ -21,6 +21,7 @@ INSTRUMENTS = [
     {"yfinance": "^NDX",     "hl_coin": "XYZ100",     "category": "index",     "description": "Nasdaq 100"},
     {"yfinance": "^RUT",     "hl_coin": "SMALL2000",  "category": "index",     "description": "Russell 2000"},
     {"yfinance": "^N225",    "hl_coin": "JP225",      "category": "index",     "description": "Nikkei 225"},
+    {"yfinance": "EWY",      "hl_coin": "EWY",        "category": "index",     "description": "iShares MSCI South Korea ETF"},
 
     # Commodities
     {"yfinance": "GC=F",     "hl_coin": "GOLD",       "category": "commodity", "description": "Gold Futures"},
@@ -29,6 +30,11 @@ INSTRUMENTS = [
     {"yfinance": "BZ=F",     "hl_coin": "BRENTOIL",   "category": "commodity", "description": "Brent Crude Oil"},
     {"yfinance": "NG=F",     "hl_coin": "NATGAS",     "category": "commodity", "description": "Natural Gas"},
     {"yfinance": "HG=F",     "hl_coin": "COPPER",     "category": "commodity", "description": "Copper Futures"},
+    # NOTE: PAXG and XAUT are deliberately NOT here. The universe lists them
+    # under family=commodity, but they are tokenised-gold *crypto* perps on
+    # Binance (contractType PERPETUAL, not TRADIFI_PERPETUAL) — GOLD (GC=F)
+    # above is already their Yahoo proxy at the family level. Adding either
+    # would double-count the precious-metals family. Do not "fix" this.
 
     # Stocks — Tech
     {"yfinance": "AAPL",     "hl_coin": "AAPL",       "category": "stock",     "description": "Apple"},
@@ -37,12 +43,17 @@ INSTRUMENTS = [
     {"yfinance": "GOOGL",    "hl_coin": "GOOGL",      "category": "stock",     "description": "Alphabet"},
     {"yfinance": "AMD",      "hl_coin": "AMD",        "category": "stock",     "description": "AMD"},
     {"yfinance": "TSM",      "hl_coin": "TSM",        "category": "stock",     "description": "TSMC"},
+    {"yfinance": "INTC",     "hl_coin": "INTC",       "category": "stock",     "description": "Intel"},
+    {"yfinance": "MU",       "hl_coin": "MU",         "category": "stock",     "description": "Micron Technology"},
+    {"yfinance": "SNDK",     "hl_coin": "SNDK",       "category": "stock",     "description": "SanDisk"},
 
     # Stocks — Consumer/Finance
     {"yfinance": "AMZN",     "hl_coin": "AMZN",       "category": "stock",     "description": "Amazon"},
     {"yfinance": "META",     "hl_coin": "META",       "category": "stock",     "description": "Meta"},
     {"yfinance": "COIN",     "hl_coin": "COIN",       "category": "stock",     "description": "Coinbase"},
     {"yfinance": "BABA",     "hl_coin": "BABA",       "category": "stock",     "description": "Alibaba"},
+    {"yfinance": "CRCL",     "hl_coin": "CRCL",       "category": "stock",     "description": "Circle Internet Group"},
+    {"yfinance": "HOOD",     "hl_coin": "HOOD",       "category": "stock",     "description": "Robinhood Markets"},
 
     # Stocks — Auto/Energy/Other
     {"yfinance": "TSLA",     "hl_coin": "TSLA",       "category": "stock",     "description": "Tesla"},
