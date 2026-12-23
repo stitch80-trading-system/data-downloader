@@ -2,17 +2,18 @@
 Instrument mapping between Yahoo Finance tickers and Hyperliquid coin names.
 
 Each entry maps:
-  - yfinance_ticker: Yahoo Finance symbol for downloading historical data
+  - yfinance: Yahoo Finance symbol for downloading historical data
   - hl_coin: Bare asset name (used in CSV filenames and --coins filters)
   - dex: Hyperliquid builder dex the asset trades on, or None if it has no
     Hyperliquid market (assigned below; add an explicit "dex" key to override)
   - category: Asset class for reporting
   - description: Human-readable name
 
-The Kafka symbol must be the CANONICAL Hyperliquid identifier from
-canonical_coin(): HIP-3 assets carry the dex prefix on the wire (the API echoes
-candle.s = "xyz:GOLD", and the realtime producers publish symbol "XYZ:GOLD").
-Bare symbols like "GOLD" never match live data or config override keys.
+canonical_coin() returns the Hyperliquid venue identifier: HIP-3 assets carry the
+dex prefix on the wire (the API echoes candle.s = "xyz:GOLD", and the realtime
+producers publish symbol "XYZ:GOLD"). load_to_kafka.py deliberately does not use
+it: Yahoo proxy bars are published under the bare name ("GOLD") so they cannot
+collide with venue data.
 """
 
 INSTRUMENTS = [
