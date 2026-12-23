@@ -132,8 +132,10 @@ def purge_topic(admin_client: AdminClient, topic: str) -> int:
     """Delete every record in `topic`, keeping the topic itself. Returns the
     number of records deleted.
 
-    The processing core does not deduplicate, so bars left over from an earlier
-    load would be fed into its indicators a second time.
+    Clearing keeps a reload from leaving every bar in the topic twice. The core
+    would drop the repeats as stale only if the reload did not reset its state,
+    and every load sends X-Warmup-Reset on its first record, so a core reading
+    both loads would process each of them.
     """
     try:
         metadata = admin_client.list_topics(topic, timeout=10).topics[topic]
