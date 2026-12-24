@@ -14,7 +14,11 @@ in the IndicatorProcessor. All records get the X-Warmup header.
 Usage:
     python load_to_kafka.py [--input ./data] [--bootstrap-servers localhost:9092]
                             [--schema-registry http://localhost:8081]
-                            [--coins SP500 GOLD AAPL]
+                            [--coins SP500 GOLD AAPL] [--append]
+
+Records already in a topic are deleted before it is loaded, unless --append is
+given. The exit status is non-zero if any record was not delivered, or if a name
+given to --coins has no CSV file.
 
 Requires Kafka and Schema Registry to be running.
 """
@@ -27,11 +31,12 @@ import os
 import struct
 import sys
 import time
+from typing import Callable, NamedTuple, Optional
 
 import fastavro
 import pandas as pd
-from confluent_kafka import KafkaError, KafkaException, Producer
-from confluent_kafka.admin import AdminClient, NewTopic
+from confluent_kafka import KafkaError, KafkaException, Producer, TopicPartition
+from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
 import urllib.request
 
 from instruments import BY_HL_COIN
@@ -72,6 +77,16 @@ TOPIC_CONFIG = {
     "cleanup.policy": "delete",
 }
 
+# Longer than librdkafka's default message.timeout.ms (5 minutes), so every
+# message has had its delivery callback before the flush gives up.
+FLUSH_TIMEOUT_SECONDS = 330
+
+
+class LoadResult(NamedTuple):
+    delivered: int
+    failed: int
+    undelivered: int  # no delivery report by the time flush() returned
+
 
 def topic_name(prefix: str, coin: str, interval: str) -> str:
     """Kafka topic for a coin+interval in the Yahoo proxy namespace. Colons
@@ -81,19 +96,18 @@ def topic_name(prefix: str, coin: str, interval: str) -> str:
     return f"{prefix}.{coin.lower().replace(':', '_')}.{interval}"
 
 
-def ensure_topic_exists(admin_client: AdminClient, topic: str) -> None:
-    """Create `topic` if the broker doesn't already have it.
+def ensure_topic_exists(admin_client: AdminClient, topic: str) -> bool:
+    """Create `topic` if the broker doesn't already have it. Returns True if
+    this call created it.
 
     The broker runs with KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=false, so unlike
     the two JVM loaders — which each provision their topic via a
     KafkaTopicManager before ingesting — nothing creates these topics for us.
-    This mirrors only their creation step, not their clearing step: it never
-    touches a topic that already exists, so re-running this script simply
-    re-produces and upserts.
+    This mirrors their creation step; purge_topic() mirrors their clearing step.
     """
     existing = admin_client.list_topics(timeout=10).topics
     if topic in existing:
-        return
+        return False
 
     new_topic = NewTopic(
         topic,
@@ -105,11 +119,48 @@ def ensure_topic_exists(admin_client: AdminClient, topic: str) -> None:
     try:
         futures[topic].result()  # blocks until creation completes
         print(f"  Created topic: {topic}")
+        return True
     except KafkaException as e:
         if e.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
             pass  # harmless race with another creator
         else:
             raise RuntimeError(f"Failed to create topic '{topic}': {e}") from e
+    return False
+
+
+def purge_topic(admin_client: AdminClient, topic: str) -> int:
+    """Delete every record in `topic`, keeping the topic itself. Returns the
+    number of records deleted.
+
+    Clearing keeps a reload from leaving every bar in the topic twice. The core
+    would drop the repeats as stale only if the reload did not reset its state,
+    and every load sends X-Warmup-Reset on its first record, so a core reading
+    both loads would process each of them.
+    """
+    try:
+        metadata = admin_client.list_topics(topic, timeout=10).topics[topic]
+        if metadata.error is not None:
+            raise KafkaException(metadata.error)
+        partitions = [TopicPartition(topic, p) for p in metadata.partitions]
+
+        def offsets(spec):
+            futures = admin_client.list_offsets({tp: spec for tp in partitions})
+            return {tp.partition: f.result().offset for tp, f in futures.items()}
+
+        earliest = offsets(OffsetSpec.earliest())
+        latest = offsets(OffsetSpec.latest())
+        to_delete = [TopicPartition(topic, p, end)
+                     for p, end in latest.items() if end > earliest[p]]
+        if not to_delete:
+            return 0
+
+        for future in admin_client.delete_records(to_delete).values():
+            future.result()
+    except KafkaException as e:
+        raise RuntimeError(f"Failed to clear topic '{topic}': {e}") from e
+
+    return sum(tp.offset - earliest[tp.partition] for tp in to_delete)
+
 
 # Parse the Avro schema for fastavro
 PARSED_SCHEMA = fastavro.parse_schema(AVRO_SCHEMA_DICT)
@@ -144,26 +195,25 @@ def serialize_avro(record: dict, schema_id: int) -> bytes:
     return buf.getvalue()
 
 
-def delivery_report(err, msg):
-    """Kafka delivery callback."""
-    if err is not None:
-        print(f"  Delivery failed: {err}")
-
-
 def load_csv_to_kafka(filepath: str, coin: str, interval: str,
                       producer: Producer, schema_id: int,
-                      topic_prefix: str) -> int:
-    """Load a single CSV file into a Kafka topic."""
+                      topic_prefix: str,
+                      before_produce: Optional[Callable[[], None]] = None) -> LoadResult:
+    """Load a single CSV file into a Kafka topic.
+
+    `before_produce` runs once all records are serialized and before the first
+    one is sent; it is not called for a CSV with no rows.
+    """
     topic = topic_name(topic_prefix, coin, interval)
 
     df = pd.read_csv(filepath)
     if df.empty:
-        return 0
+        return LoadResult(0, 0, 0)
 
     # Sort by open_time to ensure chronological order
     df = df.sort_values("open_time").reset_index(drop=True)
 
-    record_count = 0
+    messages = []
     for idx, row in df.iterrows():
         record = {
             "symbol": coin.upper(),
@@ -190,22 +240,39 @@ def load_csv_to_kafka(filepath: str, coin: str, interval: str,
         if idx == 0:
             headers.append(("X-Warmup-Reset", b"true"))
 
+        messages.append((record["symbol"], value, headers))
+
+    if before_produce is not None:
+        before_produce()
+
+    delivered = 0
+    failed = 0
+
+    def delivery_report(err, msg):
+        nonlocal delivered, failed
+        if err is not None:
+            failed += 1
+            print(f"  Delivery failed: {err}")
+        else:
+            delivered += 1
+
+    for record_count, (key, value, headers) in enumerate(messages, start=1):
+        # Keyed by symbol, as in the exchange loaders, so a symbol's bars stay
+        # in order on one partition.
         producer.produce(
             topic=topic,
-            key=str(int(row["open_time"])),
+            key=key,
             value=value,
             headers=headers,
             callback=delivery_report,
         )
 
-        record_count += 1
-
         # Flush periodically to avoid buffer overflow
         if record_count % 1000 == 0:
             producer.flush()
 
-    producer.flush()
-    return record_count
+    producer.flush(FLUSH_TIMEOUT_SECONDS)
+    return LoadResult(delivered, failed, len(messages) - delivered - failed)
 
 
 def main():
@@ -220,6 +287,8 @@ def main():
                         help=f"Kafka topic prefix, default: {TOPIC_PREFIX}")
     parser.add_argument("--coins", nargs="*", default=None,
                         help="Specific coins to load (e.g., SP500 GOLD). Loads all CSVs if omitted.")
+    parser.add_argument("--append", action="store_true",
+                        help="Keep the records already in each topic instead of deleting them first.")
     args = parser.parse_args()
 
     # Find CSV files
@@ -232,10 +301,13 @@ def main():
 
     # Filter if specific coins requested (bare or prefixed names both accepted:
     # "GOLD" and "xyz:GOLD" select the same GOLD_1d.csv)
+    unmatched = []
     if args.coins:
         coins_set = set(c.upper().split(":")[-1] for c in args.coins)
         csv_files = [f for f in csv_files
                      if os.path.basename(f).replace("_1d.csv", "").upper() in coins_set]
+        found = {os.path.basename(f).replace("_1d.csv", "").upper() for f in csv_files}
+        unmatched = sorted(coins_set - found)
 
     print(f"Found {len(csv_files)} CSV files to load")
     print(f"Kafka: {args.bootstrap_servers}")
@@ -257,7 +329,7 @@ def main():
     producer = Producer(producer_conf)
     admin_client = AdminClient({"bootstrap.servers": args.bootstrap_servers})
 
-    total_records = 0
+    total_delivered = total_failed = total_undelivered = 0
     for filepath in csv_files:
         filename = os.path.basename(filepath)
         parts = filename.replace(".csv", "").split("_")
@@ -287,26 +359,44 @@ def main():
 
         # The broker doesn't auto-create topics — make sure it exists before
         # we register a schema or produce against it.
-        ensure_topic_exists(admin_client, topic)
+        created = ensure_topic_exists(admin_client, topic)
 
         # Register schema if not cached
         if topic not in schema_cache:
             schema_cache[topic] = register_schema(args.schema_registry, topic)
 
-        count = load_csv_to_kafka(
+        def clear_topic(topic=topic, created=created):
+            # A topic created just now is empty, and its metadata may not have
+            # reached every broker yet.
+            try:
+                cleared = 0 if created else purge_topic(admin_client, topic)
+            except RuntimeError as e:
+                sys.exit(str(e))
+            print(f"  Cleared {cleared} records from {topic}")
+
+        result = load_csv_to_kafka(
             filepath=filepath,
             coin=coin,
             interval=interval,
             producer=producer,
             schema_id=schema_cache[topic],
             topic_prefix=args.topic_prefix,
+            before_produce=None if args.append else clear_topic,
         )
 
-        print(f"  {coin:<15} -> {topic:<45} {count:>6} records")
-        total_records += count
+        print(f"  {coin:<15} -> {topic:<45} {result.delivered:>6} delivered, "
+              f"{result.failed} failed, {result.undelivered} undelivered")
+        total_delivered += result.delivered
+        total_failed += result.failed
+        total_undelivered += result.undelivered
 
     print("-" * 70)
-    print(f"Total: {total_records:,} records loaded to Kafka")
+    print(f"Total: {total_delivered:,} records delivered, {total_failed:,} failed, "
+          f"{total_undelivered:,} undelivered")
+    if unmatched:
+        sys.exit(f"No CSV file for: {', '.join(unmatched)}")
+    if total_failed or total_undelivered:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
