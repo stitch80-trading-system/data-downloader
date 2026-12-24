@@ -22,6 +22,6 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt
-      # There are no automated tests; this only checks that every script compiles.
+      - run: pip install -r requirements-dev.txt
       - run: python -m compileall -q .
+      - run: python -m pytest

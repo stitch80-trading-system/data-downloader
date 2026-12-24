@@ -29,7 +29,7 @@ flowchart LR
     Y[Yahoo Finance] -- "yfinance, 1d bars" --> D[download_historical.py]
     D --> C[(data/COIN_1d.csv)]
     C --> L[load_to_kafka.py]
-    L -- "create missing topic" --> K[(Kafka)]
+    L -- "create or clear topic" --> K[(Kafka)]
     L -- "register schema" --> SR[Schema Registry]
     L -- "proxy.yahoo.klines.*" --> K
     K --> P[Processing core]
@@ -46,6 +46,13 @@ flowchart LR
   and an integer division silently produced wrong values.
 - **Topics.** `proxy.yahoo.klines.<coin>.1d`, for example `proxy.yahoo.klines.gold.1d`.
   Missing topics are created with 1 partition, replication factor 1 and unlimited retention.
+- **Reloading.** Before loading a file, the loader deletes the records already in its topic, as
+  the exchange loaders do, and prints how many it cleared. `--append` keeps them. If the deletion
+  fails, nothing is sent to that topic and the loader stops.
+- **Delivery.** Delivered, failed and undelivered records are counted per topic and in the final
+  summary. The exit status is non-zero if any record was not delivered, or if a `--coins` name
+  has no CSV file (the names that match are still loaded).
+- **Keys.** The record key is the symbol, as in the exchange loaders.
 - **Records.** Avro in the Confluent wire format, with the same `HistoricalKlineEvent` fields as
   the exchange loaders. `numberOfTrades` and the quote and taker volumes are zero.
 - **Symbols.** The bare name (`GOLD`), not the Hyperliquid form (`xyz:GOLD`). Otherwise proxy
@@ -72,6 +79,10 @@ python load_to_kafka.py --input ./data
 | `--bootstrap-servers` | load | `localhost:9092` |
 | `--schema-registry` | load | `http://localhost:8081` |
 | `--topic-prefix` | load | `proxy.yahoo.klines` |
+| `--append` | load | off |
+
+A default run deletes the existing records of every topic it loads under `--topic-prefix`, so
+pointing the prefix at another loader's namespace clears those topics; `--append` avoids this.
 
 The configuration is command-line options only; there are no environment variables. Loading
 needs Kafka and a Confluent Schema Registry, both in the Compose stack of the
@@ -79,19 +90,19 @@ needs Kafka and a Confluent Schema Registry, both in the Compose stack of the
 
 ## Tests
 
-The repository has no automated tests. CI installs the dependencies and checks that the
-scripts compile.
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests cover the loader and use in-memory stand-ins for Kafka. CI compiles the scripts and
+runs the tests.
 
 ## Known limitations
 
 - Proxy bars are not venue prices: they follow exchange trading hours and have weekend gaps,
   while the perpetual contracts trade continuously.
 - `close_time` is set to `open_time` plus 24 hours minus 1 ms for every bar.
-- Re-running the loader appends to the topic; it does not clear it.
-- Records are keyed by open time, not by symbol as in the exchange loaders. This is harmless
-  with the 1-partition topics the script creates, but with more partitions a symbol's bars
-  would be spread across them. Found by code reading, not reproduced.
-- Delivery failures are printed but do not stop the script or change the record count.
 - Yahoo Finance is accessed through an unofficial library and can change or rate-limit; its
   data is subject to Yahoo's terms of use.
 
